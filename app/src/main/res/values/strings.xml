@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Voice Note Studio</string>
+    <string name="recording">Recording</string>
+    <string name="stop">Stop</string>
+    <string name="start">Start</string>
+    <string name="permission_rationale">We need permission to record calls.</string>
+    <string name="permission_denied">Permission denied.</string>
+</resources>

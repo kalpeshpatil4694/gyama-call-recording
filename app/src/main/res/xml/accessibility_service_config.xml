@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Deprecated: no AccessibilityService is declared. Kept as an empty placeholder
+     so legacy references do not break the build. Recording is manual-only. -->
+<resources />

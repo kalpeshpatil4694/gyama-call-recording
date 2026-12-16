@@ -1,0 +1,142 @@
+name: Build Generated Android APK
+on: [push, workflow_dispatch]
+concurrency:
+  group: generated-apk-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GYAMA_KEYSTORE_BASE64: ${{ secrets.GYAMA_KEYSTORE_BASE64 }}
+      GYAMA_KEYSTORE_PASSWORD: ${{ secrets.GYAMA_KEYSTORE_PASSWORD }}
+      GYAMA_KEY_ALIAS: ${{ secrets.GYAMA_KEY_ALIAS }}
+      GYAMA_KEY_PASSWORD: ${{ secrets.GYAMA_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.9"
+      - name: Run lint, unit tests, and APK builds
+        run: gradle --no-daemon -Pandroid.useAndroidX=true -Pandroid.suppressUnsupportedCompileSdk=35 :app:lintDebug :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+      - name: Sign and verify release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED="app/build/outputs/apk/release/app-release.apk"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" \( -type f -o -type l \) -name apksigner | sort -V | tail -1)"
+          ZIPALIGN="$(find "$SDK_DIR/build-tools" \( -type f -o -type l \) -name zipalign | sort -V | tail -1)"
+          if [[ -z "${APKSIGNER:-}" || ! -x "$APKSIGNER" ]]; then
+            echo "::error::Android SDK build-tools apksigner not found"
+            exit 1
+          fi
+          if [[ -s "$SIGNED" ]]; then
+            echo "SIGNING_MODE=GRADLE_SIGNING_CONFIG" >> "$GITHUB_ENV"
+          else
+            test -s "$UNSIGNED"
+            ALIGNED="$RUNNER_TEMP/app-release-aligned.apk"
+            if [[ -n "${ZIPALIGN:-}" && -x "$ZIPALIGN" ]]; then
+              "$ZIPALIGN" -p -f 4 "$UNSIGNED" "$ALIGNED"
+            else
+              cp "$UNSIGNED" "$ALIGNED"
+            fi
+            SIGNING_MODE="CI_INSTALL_TEST_KEYSTORE"
+            KEYSTORE="$RUNNER_TEMP/gyama-release.p12"
+            STORE_PASS="gyama-ci-install-key"
+            KEY_ALIAS="gyama-app"
+            KEY_PASS="$STORE_PASS"
+            if [[ -n "${GYAMA_KEYSTORE_BASE64:-}" && -n "${GYAMA_KEYSTORE_PASSWORD:-}" && -n "${GYAMA_KEY_ALIAS:-}" ]]; then
+              KEYSTORE="$RUNNER_TEMP/user-release.keystore"
+              printf '%s' "$GYAMA_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE"
+              test -s "$KEYSTORE"
+              STORE_PASS="$GYAMA_KEYSTORE_PASSWORD"
+              KEY_ALIAS="$GYAMA_KEY_ALIAS"
+              KEY_PASS="${GYAMA_KEY_PASSWORD:-$GYAMA_KEYSTORE_PASSWORD}"
+              SIGNING_MODE="USER_RELEASE_KEYSTORE"
+            else
+              keytool -genkeypair -v \
+                -keystore "$KEYSTORE" \
+                -storetype PKCS12 \
+                -storepass "$STORE_PASS" \
+                -keypass "$KEY_PASS" \
+                -alias "$KEY_ALIAS" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 3650 \
+                -dname "CN=${GITHUB_REPOSITORY_OWNER:-Developer}, OU=Mobile, O=Independent App, L=City, S=State, C=IN"
+            fi
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE" \
+              --ks-pass "pass:$STORE_PASS" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASS" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$SIGNED" \
+              "$ALIGNED"
+            rm -f "$KEYSTORE" "$ALIGNED"
+            echo "SIGNING_MODE=$SIGNING_MODE" >> "$GITHUB_ENV"
+          fi
+          "$APKSIGNER" verify --verbose "$SIGNED"
+          CERT_OUT="$("$APKSIGNER" verify --print-certs "$SIGNED" 2>&1)"
+          CERT_SHA256="$(printf '%s\n' "$CERT_OUT" | python3 -c '
+          import re, sys
+          lines = sys.stdin.read().splitlines()
+          pat = re.compile(r"((?:[0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2}|[0-9a-fA-F]{64})")
+          for idx, line in enumerate(lines):
+              if re.search(r"sha-?256", line, re.IGNORECASE):
+                  m = pat.search(line) or (pat.search(lines[idx + 1]) if idx + 1 < len(lines) else None)
+                  if m:
+                      print(m.group(1).replace(":", "").upper())
+                      break
+          ')"
+          echo "RELEASE_SIGNER_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+      - name: Verify APK outputs and generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          test -s app/build/outputs/apk/release/app-release.apk
+          (cd app/build/outputs/apk/debug && sha256sum app-debug.apk > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+          (cd app/build/outputs/apk/release && sha256sum app-release.apk > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+          RELEASE_SHA="$(awk '{print $1}' app/build/outputs/apk/release/SHA256SUMS.txt)"
+          RELEASE_SHA="$RELEASE_SHA" python3 -c '
+          import json, os
+          summary = {
+              "commitSha": os.environ.get("GITHUB_SHA", ""),
+              "branch": os.environ.get("GITHUB_REF_NAME", ""),
+              "workflowRunId": os.environ.get("GITHUB_RUN_ID", ""),
+              "signingMode": os.environ.get("SIGNING_MODE", "CI_INSTALL_TEST_KEYSTORE"),
+              "signerCertSha256": os.environ.get("RELEASE_SIGNER_SHA256", ""),
+              "releaseApkSha256": os.environ.get("RELEASE_SHA", ""),
+              "apkSignatureVerified": True
+          }
+          with open("app/build/outputs/apk/release/verification-summary.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, indent=2)
+              f.write("\n")
+          '
+      - name: Clean temporary signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/gyama-release.p12" "$RUNNER_TEMP/user-release.keystore" "$RUNNER_TEMP/app-release-aligned.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated-apk-bundle
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/SHA256SUMS.txt
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/SHA256SUMS.txt
+            app/build/outputs/apk/release/verification-summary.json
+          if-no-files-found: error
+          retention-days: 14
